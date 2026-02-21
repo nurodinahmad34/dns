@@ -4,19 +4,53 @@ import os
 os.environ['TZ'] = 'UTC'
 
 import logging
-from dotenv import load_dotenv
+import json
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, ContextTypes, ConversationHandler, MessageHandler, filters, CallbackQueryHandler
 import requests
 
-# Load environment variables
-load_dotenv()
+# File konfigurasi
+CONFIG_FILE = 'config.json'
 
-# Configuration
-BOT_TOKEN = os.getenv('BOT_TOKEN')
-CF_API_TOKEN = os.getenv('CF_API_TOKEN')
-CF_ZONE_ID = os.getenv('CF_ZONE_ID')
-ALLOWED_USER_IDS = [int(x.strip()) for x in os.getenv('ALLOWED_USER_IDS', '').split(',') if x.strip()]
+# ========== MANAJEMEN KONFIGURASI ==========
+def load_config():
+    """Membaca file konfigurasi JSON"""
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, 'r') as f:
+            return json.load(f)
+    return None
+
+def save_config(config):
+    """Menyimpan konfigurasi ke file JSON"""
+    with open(CONFIG_FILE, 'w') as f:
+        json.dump(config, f, indent=4)
+
+# Jika file konfigurasi belum ada, minta input di terminal
+config = load_config()
+if not config or 'bot_token' not in config:
+    print("🔧 Konfigurasi pertama kali. Masukkan data berikut:")
+    bot_token = input("BOT_TOKEN: ").strip()
+    cf_api_token = input("CF_API_TOKEN: ").strip()
+    cf_zone_id = input("CF_ZONE_ID: ").strip()
+    allowed_ids = input("ALLOWED_USER_IDS (pisahkan koma, misal: 123456,789012): ").strip()
+    allowed_user_ids = [int(x.strip()) for x in allowed_ids.split(',') if x.strip()]
+    
+    config = {
+        'bot_token': bot_token,
+        'cf_api_token': cf_api_token,
+        'cf_zone_id': cf_zone_id,
+        'allowed_user_ids': allowed_user_ids,
+        'required_group_id': -1001922430335   # ID grup yang diwajibkan
+    }
+    save_config(config)
+    print("✅ Konfigurasi tersimpan di config.json")
+
+# Ambil nilai dari konfigurasi
+BOT_TOKEN = config['bot_token']
+CF_API_TOKEN = config['cf_api_token']
+CF_ZONE_ID = config['cf_zone_id']
+ALLOWED_USER_IDS = config['allowed_user_ids']
+REQUIRED_GROUP_ID = config['required_group_id']
 
 # Cloudflare API URL
 CF_API_URL = f"https://api.cloudflare.com/client/v4/zones/{CF_ZONE_ID}/dns_records"
@@ -30,11 +64,28 @@ logging.basicConfig(
     level=logging.INFO
 )
 
-def is_user_allowed(user_id):
+# ========== FUNGSI OTORISASI ==========
+def is_user_allowed_sync(user_id):
+    """Cek apakah user termasuk dalam daftar ALLOWED_USER_IDS (synchronous)"""
     return user_id in ALLOWED_USER_IDS
 
-# === FUNGSI CLOUDFLARE ===
+async def is_user_in_group(user_id, context):
+    """Cek apakah user adalah anggota grup REQUIRED_GROUP_ID"""
+    try:
+        member = await context.bot.get_chat_member(chat_id=REQUIRED_GROUP_ID, user_id=user_id)
+        return member.status in ['member', 'administrator', 'creator']
+    except Exception as e:
+        logging.error(f"Gagal memeriksa keanggotaan grup: {e}")
+        return False
 
+async def is_user_authorized(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Gabungan: user diperbolehkan jika ada di ALLOWED_USER_IDS atau anggota grup wajib"""
+    user_id = update.effective_user.id
+    if is_user_allowed_sync(user_id):
+        return True
+    return await is_user_in_group(user_id, context)
+
+# ========== FUNGSI CLOUDFLARE ==========
 def get_all_records():
     """Ambil semua DNS records"""
     headers = {
@@ -136,11 +187,10 @@ def is_valid_ip(ip):
             return False
     return True
 
-# === HANDLER BOT ===
-
+# ========== HANDLER BOT ==========
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_user_allowed(update.effective_user.id):
-        await update.message.reply_text("❌ Anda tidak diizinkan menggunakan bot ini.")
+    if not await is_user_authorized(update, context):
+        await update.message.reply_text("❌ Anda tidak diizinkan menggunakan bot ini. Harap bergabung dengan grup terlebih dahulu.")
         return
     
     await update.message.reply_text(
@@ -154,7 +204,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_user_allowed(update.effective_user.id):
+    if not await is_user_authorized(update, context):
+        await update.message.reply_text("❌ Anda tidak diizinkan menggunakan bot ini.")
         return
     
     help_text = """
@@ -178,8 +229,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(help_text)
 
 async def add_record_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_user_allowed(update.effective_user.id):
-        return
+    if not await is_user_authorized(update, context):
+        await update.message.reply_text("❌ Anda tidak diizinkan menggunakan bot ini.")
+        return ConversationHandler.END
     
     await update.message.reply_text(
         "📝 **Tambah DNS Record A BARU**\n\n"
@@ -189,6 +241,10 @@ async def add_record_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return GETTING_NAME
 
 async def get_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_user_authorized(update, context):
+        await update.message.reply_text("❌ Anda tidak diizinkan menggunakan bot ini.")
+        return ConversationHandler.END
+    
     subdomain_name = update.message.text
     
     # Cek apakah record sudah ada
@@ -210,6 +266,10 @@ async def get_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return GETTING_IP
 
 async def get_ip_and_create(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_user_authorized(update, context):
+        await update.message.reply_text("❌ Anda tidak diizinkan menggunakan bot ini.")
+        return ConversationHandler.END
+    
     ip_address = update.message.text
     subdomain_name = context.user_data['subdomain_name']
     
@@ -235,7 +295,8 @@ async def get_ip_and_create(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 async def list_records(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_user_allowed(update.effective_user.id):
+    if not await is_user_authorized(update, context):
+        await update.message.reply_text("❌ Anda tidak diizinkan menggunakan bot ini.")
         return
     
     records = get_all_records()
@@ -293,8 +354,9 @@ async def list_records(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(message)
 
 async def delete_record_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_user_allowed(update.effective_user.id):
-        return
+    if not await is_user_authorized(update, context):
+        await update.message.reply_text("❌ Anda tidak diizinkan menggunakan bot ini.")
+        return ConversationHandler.END
     
     # Tampilkan A records saja untuk dipilih
     records = get_all_records()
@@ -327,6 +389,10 @@ async def delete_record_start(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def handle_delete_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+    
+    if not await is_user_authorized(update, context):
+        await query.edit_message_text("❌ Anda tidak diizinkan menggunakan bot ini.")
+        return ConversationHandler.END
     
     if query.data == "cancel":
         await query.edit_message_text("❌ Penghapusan dibatalkan.")
@@ -367,6 +433,10 @@ async def confirm_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     
+    if not await is_user_authorized(update, context):
+        await query.edit_message_text("❌ Anda tidak diizinkan menggunakan bot ini.")
+        return ConversationHandler.END
+    
     if query.data == "cancel":
         await query.edit_message_text("❌ Penghapusan dibatalkan.")
         return ConversationHandler.END
@@ -385,18 +455,13 @@ async def confirm_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Perintah cancel tetap bisa dijalankan tanpa otorisasi (untuk keluar dari dialog)
     await update.message.reply_text("❌ Dibatalkan.")
     return ConversationHandler.END
 
 def main():
     # Set timezone
     os.environ['TZ'] = 'UTC'
-    
-    # Check environment variables
-    if not all([BOT_TOKEN, CF_API_TOKEN, CF_ZONE_ID]):
-        print("❌ Error: Missing environment variables!")
-        print("Please check your .env file")
-        return
     
     # Create application
     application = Application.builder().token(BOT_TOKEN).build()
